@@ -451,6 +451,17 @@ def getRasterBounds(rasterFiles, maxExtentKm=100.0):
                 except Exception as e:
                     log.warning(f"Error reading header: {e}")
                 pbar.update(1)
+
+    # Keep only files whose headers could be read successfully.
+    # This prevents merge() from crashing later on stale/missing/corrupt files.
+    if len(header_files) != len(rasterFiles):
+        dropped = len(rasterFiles) - len(header_files)
+        log.warning(
+            "Header validation dropped %d unreadable raster(s); proceeding with %d valid files.",
+            dropped,
+            len(header_files),
+        )
+        rasterFiles[:] = header_files
     
     if not headers:
         raise ValueError("No valid raster headers found")
@@ -570,6 +581,9 @@ def mergeRasters(rasterFiles, bounds, mergeMethod="max"):
         2D array containing the merged raster data
     """
 
+    if not rasterFiles:
+        raise ValueError("No raster files provided for merge")
+
     # Check if input rasters are uint16 compressed (scaled PPR values)
     # We need to read scale_factor from metadata to de-scale after merging
     scale_factor = None
@@ -581,7 +595,31 @@ def mergeRasters(rasterFiles, bounds, mergeMethod="max"):
     
     # Merge data with rasterio
     # If something other than min/max is wanted, it is possible to provide a custom function to merge
-    mergedData, outputTransform = merge(rasterFiles, method=mergeMethod, masked=True)
+    try:
+        mergedData, outputTransform = merge(rasterFiles, method=mergeMethod, masked=True)
+    except Exception as e:
+        # Files can disappear/become unreadable between header scan and merge.
+        # Retry once with files that still exist and can be opened.
+        log.warning("Initial raster merge failed (%s). Retrying with readable files only.", e)
+        valid_files = []
+        for path in rasterFiles:
+            try:
+                with rasterio.open(path):
+                    pass
+                valid_files.append(path)
+            except Exception as check_exc:
+                log.warning("Skipping unreadable raster during merge retry: %s (%s)", path, check_exc)
+
+        if not valid_files:
+            raise ValueError("No readable raster files remain for merge retry")
+
+        log.warning(
+            "Merge retry: using %d/%d readable raster files.",
+            len(valid_files),
+            len(rasterFiles),
+        )
+        rasterFiles = valid_files
+        mergedData, outputTransform = merge(rasterFiles, method=mergeMethod, masked=True)
 
     mergedData = np.squeeze(mergedData)
     
@@ -695,6 +733,24 @@ def _is_simulation_dem_clipped(peakFile, min_run_px=20):
     )
 
 
+def _collect_peak_rasters(peakFilesDir, rasterType):
+    """Collect only real peak raster files for a given raster type.
+
+    This intentionally excludes sidecar files like .aux.xml/.ovr to avoid
+    unsupported-format header errors during merge.
+    """
+    out = []
+    if not peakFilesDir.is_dir():
+        return out
+
+    # Accept canonical ALARM/AvaFrame peak outputs only.
+    for ext in ("tif", "asc"):
+        out.extend(peakFilesDir.glob(f"*_{rasterType}.{ext}"))
+        out.extend(peakFilesDir.glob(f"*_{rasterType}.{ext.upper()}"))
+
+    return out
+
+
 def mergeOutputRasters(cfg, avalancheDir):
     """Merge output rasters (peakFiles) from all avalanche simulations.
 
@@ -797,7 +853,7 @@ def mergeOutputRasters(cfg, avalancheDir):
         peakFilesDir = avaDir / "Outputs" / "com1DFA" / "peakFiles"
         if not peakFilesDir.is_dir():
             continue
-        ref_files = list(peakFilesDir.glob(f"*_{reference_type}.*"))
+        ref_files = _collect_peak_rasters(peakFilesDir, reference_type)
         for ref_file in ref_files:
             if _is_simulation_dem_clipped(ref_file, min_run_px=20):
                 clipped_avaDirs.add(avaDir)
@@ -825,7 +881,30 @@ def mergeOutputRasters(cfg, avalancheDir):
                 continue
             peakFilesDir = avaDir / "Outputs" / "com1DFA" / "peakFiles"
             if peakFilesDir.is_dir():
-                rasterFiles.extend(list(peakFilesDir.glob(f"*_{rasterType}.*")))
+                rasterFiles.extend(_collect_peak_rasters(peakFilesDir, rasterType))
+
+        # Pre-filter files that already look invalid before header scan.
+        # This reduces noisy "unsupported format" warnings and avoids merge crashes.
+        valid_precheck = []
+        dropped_precheck = 0
+        for rf in rasterFiles:
+            try:
+                if not rf.exists() or rf.stat().st_size == 0:
+                    dropped_precheck += 1
+                    continue
+            except Exception:
+                dropped_precheck += 1
+                continue
+            valid_precheck.append(rf)
+        rasterFiles = valid_precheck
+
+        if dropped_precheck:
+            log.warning(
+                "%s precheck dropped %d missing/empty raster file(s) before header read.",
+                rasterType.upper(),
+                dropped_precheck,
+            )
+            print(f"  [{rasterType.upper()}] Precheck excluded {dropped_precheck} missing/empty files.")
 
         if n_excluded:
             print(f"  [{rasterType.upper()}] Excluded {n_excluded} DEM-clipped simulations.")
