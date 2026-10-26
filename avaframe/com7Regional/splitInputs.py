@@ -569,19 +569,20 @@ def clipDEMByReleaseGroup(dirList, inputDEM, outputDir, cfg, parallel=True, max_
         # Clip the DEM data (numpy slicing is very fast)
         clippedData = raster[rowStart:rowEnd, colStart:colEnd].copy()  # copy to avoid memory issues
 
-        # Handle nodata values: Convert original nodata and 0 values to np.nan
+        # Handle nodata values: Convert original nodata to np.nan
         # This ensures they are properly written as nodata in the output raster
         originalNoData = header.get("nodata_value", -9999)
         if np.isnan(originalNoData):
             originalNoData = -9999  # fallback if somehow nan got stored
 
-        # Mask both original nodata values and 0 values as invalid (set to nan)
-        # 0 values at DEM edges are artifacts from clipping beyond original DEM extent
-        invalid_mask = (clippedData == originalNoData) | (clippedData == 0)
+        # 0 is valid terrain: DTM5 stores sea level as 0, and avalanches must be
+        # able to run out onto it. Mosaic gaps are written as nodata upstream
+        # (fishnet_preprocessor), so they no longer show up as 0 here.
+        invalid_mask = clippedData == originalNoData
         if np.any(invalid_mask):
             clippedData = clippedData.astype(np.float32)  # ensure float for nan support
             clippedData[invalid_mask] = np.nan
-            log.debug(f"{dirName}: Masked {np.sum(invalid_mask)} invalid pixels (nodata/0) as nan")
+            log.debug(f"{dirName}: Masked {np.sum(invalid_mask)} nodata pixels as nan")
 
         # Create header for clipped DEM
         clippedHeader = header.copy()
