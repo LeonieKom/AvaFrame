@@ -169,12 +169,17 @@ def com1DFAMain(cfgMain, cfgInfo=""):
         # Supply compute task with inputs
         com1DFACoreTaskWithInput = partial(com1DFACoreTask, simDict, inputSimFiles, avalancheDir, outDir)
 
-        # Create parallel pool and run
-        # with multiprocessing.Pool(processes=nCPU) as pool:
-        with Pool(processes=nCPU) as pool:
-            results = pool.map(com1DFACoreTaskWithInput, simDict)
-            pool.close()
-            pool.join()
+        if nCPU == 1:
+            # One core: run in this process. A Pool(1) would start a fresh
+            # Python process per call (about 3 s of imports each), which adds
+            # up when com7Regional runs thousands of single simulations.
+            results = [com1DFACoreTaskWithInput(simName) for simName in simDict]
+        else:
+            # Create parallel pool and run
+            with Pool(processes=nCPU) as pool:
+                results = pool.map(com1DFACoreTaskWithInput, simDict)
+                pool.close()
+                pool.join()
 
         # Split results to according structures
         for result in results:

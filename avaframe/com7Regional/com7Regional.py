@@ -6,7 +6,8 @@ import shutil
 import logging
 import numpy as np
 import numpy.ma as ma
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures.process import BrokenProcessPool
 
 import avaframe.in3Utils.initializeProject as initProj
 from avaframe.com1DFA import com1DFA
@@ -113,45 +114,28 @@ def com7RegionalMain(cfgMain, cfg):
     # would cause L1 × L2 × L3 processes and overload the machine.
     cfgMain["MAIN"]["nCPU"] = "1"
 
-    # Track progress and results
-    completed = 0
-    nSuccesses = 0
-
-    # Import tqdm for progress bar
-    from tqdm import tqdm
-    
     print(f"\n{'='*70}")
     print(f"STEP 2/3: Running {nAvaDirs} avalanche simulations")
     print(f"Using {nProcesses} parallel processes (budget: {workerBudget}, cores: {totalCores})")
     print(f"{'='*70}\n")
 
-    # Process avalanche directories within the regional folder concurrently
-    with ProcessPoolExecutor(max_workers=nProcesses) as executor:
-        # Submit each avalanche directory to the executor
-        futures = {
-            executor.submit(processAvaDirCom1Regional, cfgMain, cfg, avaDir): avaDir for avaDir in avaDirs
-        }
-        
-        # Use tqdm progress bar for visual feedback
-        with tqdm(total=len(avaDirs), desc="Simulating avalanches", unit="scenario", ncols=100) as pbar:
-            for future in as_completed(futures):
-                avaDir = futures[future]
-                try:
-                    resultDir, status = future.result()
-                    completed += 1
+    failed = runSimulations(cfgMain, cfg, avaDirs, nProcesses, "Simulating avalanches")
 
-                    if status == "Success":
-                        nSuccesses += 1
-                    
-                    # Update progress bar
-                    pbar.update(1)
-                    pbar.set_postfix({"success": nSuccesses, "failed": completed - nSuccesses})
+    # Retry the failed simulations once in a fresh pool. If a worker process
+    # died (BrokenProcessPool, e.g. out of memory), every simulation still
+    # queued failed with it: retry those with half the processes.
+    if failed:
+        poolBroke = any(isinstance(err, BrokenProcessPool) for err in failed.values())
+        nRetry = max(1, nProcesses // 2) if poolBroke else min(nProcesses, len(failed))
+        log.warning(
+            f"{len(failed)} simulation(s) failed"
+            + (" (a worker process died)" if poolBroke else "")
+            + f" - retrying once with {nRetry} process(es)"
+        )
+        failed = runSimulations(cfgMain, cfg, list(failed), nRetry, "Retrying failed simulations")
 
-                except Exception as e:
-                    log.error(f"Error processing {avaDir}: {e}")
-                    pbar.update(1)
-
-    log.info(f"Processing complete. Success in {nSuccesses} out of {len(avaDirs)} directories.")
+    writeFailedSimulations(regionalDir, failed)
+    log.info(f"Processing complete. Success in {nAvaDirs - len(failed)} out of {nAvaDirs} directories.")
 
     # Copy/move peak files if configured
     allPeakFilesDir = None
@@ -164,6 +148,101 @@ def com7RegionalMain(cfgMain, cfg):
         mergedRastersDir = mergeOutputRasters(cfg, regionalDir)
 
     return allPeakFilesDir, mergedRastersDir
+
+
+FAILED_SIMULATIONS_FILE = "failedSimulations.txt"
+
+# com1DFA runs inside the worker process (nCPU = 1). A worker's memory grows by
+# a few MB per simulation, so each worker is replaced after this many.
+MAX_SIMS_PER_WORKER = 20
+
+
+def runSimulations(cfgMain, cfg, avaDirs, nProcesses, description):
+    """Run com1DFA in each avalanche directory, nProcesses at a time.
+
+    Each of the nProcesses slots has its own one-worker process pool. A slot's
+    worker is replaced after MAX_SIMS_PER_WORKER simulations (its memory grows
+    by a few MB per simulation) and after it died, so a dying worker only
+    fails its own simulation. (ProcessPoolExecutor's max_tasks_per_child
+    deadlocks on Python 3.11 when it replaces a worker.)
+    A failing simulation does not stop the others.
+
+    Returns
+    -------
+    failed : dict
+        avaDir -> exception, for the simulations that failed
+    """
+    from tqdm import tqdm
+
+    failed = {}
+    nSuccesses = 0
+    queue = list(avaDirs)
+    nSlots = max(1, min(nProcesses, len(queue)))
+    pools = [None] * nSlots
+    nRun = [0] * nSlots
+    running = {}
+
+    def submitNext(slot):
+        if pools[slot] is not None and nRun[slot] >= MAX_SIMS_PER_WORKER:
+            pools[slot].shutdown(wait=False)
+            pools[slot] = None
+        if pools[slot] is None:
+            pools[slot] = ProcessPoolExecutor(max_workers=1)
+            nRun[slot] = 0
+        avaDir = queue.pop(0)
+        future = pools[slot].submit(processAvaDirCom1Regional, cfgMain, cfg, avaDir)
+        nRun[slot] += 1
+        running[future] = (slot, avaDir)
+
+    try:
+        with tqdm(total=len(queue), desc=description, unit="scenario", ncols=100) as pbar:
+            for slot in range(nSlots):
+                if queue:
+                    submitNext(slot)
+            while running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    slot, avaDir = running.pop(future)
+                    try:
+                        future.result()
+                        nSuccesses += 1
+                    except Exception as e:
+                        failed[avaDir] = e
+                        log.warning(f"Simulation failed in {avaDir}: {type(e).__name__}: {e}")
+                        if isinstance(e, BrokenProcessPool):
+                            pools[slot].shutdown(wait=False)
+                            pools[slot] = None
+                    pbar.update(1)
+                    pbar.set_postfix({"success": nSuccesses, "failed": len(failed)})
+                    if queue:
+                        submitNext(slot)
+    finally:
+        for pool in pools:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+    return failed
+
+
+def writeFailedSimulations(regionalDir, failed):
+    """List the simulations that failed after the retry in regionalDir/FAILED_SIMULATIONS_FILE.
+
+    One line per avalanche directory: name<TAB>error. An old list is removed
+    when every simulation succeeded.
+    """
+    failedPath = pathlib.Path(regionalDir) / FAILED_SIMULATIONS_FILE
+    if not failed:
+        failedPath.unlink(missing_ok=True)
+        return
+    lines = [
+        f"{pathlib.Path(avaDir).name}\t{type(err).__name__}: {err}".replace("\n", " ")
+        for avaDir, err in sorted(failed.items(), key=lambda item: str(item[0]))
+    ]
+    failedPath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log.error(
+        f"{len(failed)} simulation(s) failed twice and have no results: "
+        + ", ".join(pathlib.Path(a).name for a in sorted(map(str, failed)))
+        + f" (listed in {failedPath})"
+    )
 
 
 def _getSimCountForAvaDir_fast(avaDir):
